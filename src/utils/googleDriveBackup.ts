@@ -1,19 +1,15 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
-  getAuth,
   signInWithPopup,
   GoogleAuthProvider,
   onAuthStateChanged,
   User,
   signOut,
 } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
+import { auth } from './firebase';
 import { LegalDocument } from '../types/legal';
 import { generateOrganizedFilename } from './exportDocument';
 
-// 1. Initialize Firebase App safely (singleton)
-const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
-export const auth = getAuth(app);
+export { auth };
 
 // 2. Configure Google Auth Provider with least-privilege Drive scope
 const provider = new GoogleAuthProvider();

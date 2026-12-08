@@ -1,5 +1,6 @@
 import { io, Socket } from 'socket.io-client';
 import { LegalDocument } from '../types/legal';
+import { getConfiguredApiBaseUrl, isStaticHostingEnvironment } from './githubPagesRuntime';
 
 export type SocketConnectionStatus =
   | 'disconnected'
@@ -16,6 +17,7 @@ export interface DocumentSyncEventPayload {
 
 // Singleton socket instance & state tracking
 let socketInstance: Socket | null = null;
+let broadcastChannel: BroadcastChannel | null = null;
 let currentStatus: SocketConnectionStatus = 'disconnected';
 const statusListeners = new Set<(status: SocketConnectionStatus) => void>();
 const documentUpdateListeners = new Set<(doc: LegalDocument) => void>();
@@ -37,11 +39,65 @@ function updateStatus(newStatus: SocketConnectionStatus) {
   });
 }
 
+function dispatchIncomingUpdate(payload: LegalDocument | DocumentSyncEventPayload) {
+  const doc = payload && 'document' in payload ? payload.document : payload;
+  const sender = payload && 'senderId' in payload ? payload.senderId : undefined;
+  if (sender === CLIENT_SESSION_ID) return;
+  if (doc && doc.id) {
+    documentUpdateListeners.forEach((listener) => {
+      try {
+        listener(doc);
+      } catch (err) {
+        console.error('[Socket] Error in document update listener:', err);
+      }
+    });
+  }
+}
+
+function initStaticBroadcastSync(): void {
+  if (typeof window === 'undefined' || !('BroadcastChannel' in window)) {
+    updateStatus('disconnected');
+    return;
+  }
+  if (!broadcastChannel) {
+    broadcastChannel = new BroadcastChannel('klausa_studio_realtime_sync');
+    broadcastChannel.onmessage = (event) => {
+      const msg = event?.data;
+      if (!msg || msg.senderId === CLIENT_SESSION_ID) return;
+      if (msg.type === 'document:update' || msg.type === 'document:create') {
+        dispatchIncomingUpdate(msg.payload);
+      } else if (msg.type === 'document:delete' && msg.docId) {
+        documentDeleteListeners.forEach((listener) => {
+          try {
+            listener(msg.docId);
+          } catch {
+            // ignore
+          }
+        });
+      } else if (msg.type === 'documents:sync' && Array.isArray(msg.documents)) {
+        documentsSyncListeners.forEach((listener) => {
+          try {
+            listener(msg.documents);
+          } catch {
+            // ignore
+          }
+        });
+      }
+    };
+  }
+  updateStatus('connected');
+}
+
 /**
  * Initializes the robust Socket.io client connection with auto-reconnection,
- * backoff delay, fallback transports, and error handling.
+ * backoff delay, fallback transports, and static-host BroadcastChannel support.
  */
-export function initSocket(customUrl?: string): Socket {
+export function initSocket(customUrl?: string): Socket | null {
+  if (!customUrl && isStaticHostingEnvironment()) {
+    initStaticBroadcastSync();
+    return null;
+  }
+
   if (socketInstance && socketInstance.connected) {
     return socketInstance;
   }
@@ -53,18 +109,21 @@ export function initSocket(customUrl?: string): Socket {
 
   updateStatus('connecting');
 
-  // When customUrl is omitted, connect to the same origin host
-  const targetUrl = customUrl || (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000');
+  // When customUrl is omitted, prefer configured backend base URL or same origin host
+  const targetUrl =
+    customUrl ||
+    getConfiguredApiBaseUrl() ||
+    (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000');
 
   socketInstance = io(targetUrl, {
     transports: ['websocket', 'polling'],
     autoConnect: true,
     reconnection: true,
-    reconnectionAttempts: 15,
-    reconnectionDelay: 1000,
+    reconnectionAttempts: 5,
+    reconnectionDelay: 1200,
     reconnectionDelayMax: 5000,
     randomizationFactor: 0.5,
-    timeout: 20000,
+    timeout: 15000,
     auth: {
       clientSessionId: CLIENT_SESSION_ID,
     },
@@ -222,43 +281,59 @@ export function leaveDocumentRoom(docId: string): void {
 }
 
 /**
- * Emits a document update event to the server to synchronize across all clients.
+ * Emits a document update event to the server or BroadcastChannel to synchronize across clients/tabs.
  */
 export function emitDocumentUpdate(doc: LegalDocument): void {
-  if (!socketInstance) return;
   const payload: DocumentSyncEventPayload = {
     document: doc,
     senderId: CLIENT_SESSION_ID,
     timestamp: new Date().toISOString(),
   };
+  if (broadcastChannel) {
+    broadcastChannel.postMessage({ type: 'document:update', payload, senderId: CLIENT_SESSION_ID });
+  }
+  if (!socketInstance) return;
   socketInstance.emit('document:update', payload);
 }
 
 /**
- * Emits a newly created document event to the server.
+ * Emits a newly created document event to the server or BroadcastChannel.
  */
 export function emitDocumentCreate(doc: LegalDocument): void {
-  if (!socketInstance) return;
   const payload: DocumentSyncEventPayload = {
     document: doc,
     senderId: CLIENT_SESSION_ID,
     timestamp: new Date().toISOString(),
   };
+  if (broadcastChannel) {
+    broadcastChannel.postMessage({ type: 'document:create', payload, senderId: CLIENT_SESSION_ID });
+  }
+  if (!socketInstance) return;
   socketInstance.emit('document:create', payload);
 }
 
 /**
- * Emits a document deletion event to the server.
+ * Emits a document deletion event to the server or BroadcastChannel.
  */
 export function emitDocumentDelete(docId: string): void {
+  if (broadcastChannel) {
+    broadcastChannel.postMessage({ type: 'document:delete', docId, senderId: CLIENT_SESSION_ID });
+  }
   if (!socketInstance) return;
   socketInstance.emit('document:delete', { docId, senderId: CLIENT_SESSION_ID });
 }
 
 /**
- * Emits a full document list sync to the server.
+ * Emits a full document list sync to the server or BroadcastChannel.
  */
 export function emitDocumentsSync(docs: LegalDocument[]): void {
+  if (broadcastChannel) {
+    broadcastChannel.postMessage({
+      type: 'documents:sync',
+      documents: docs,
+      senderId: CLIENT_SESSION_ID,
+    });
+  }
   if (!socketInstance) return;
   socketInstance.emit('documents:sync', { documents: docs, senderId: CLIENT_SESSION_ID });
 }
@@ -270,6 +345,10 @@ export function disconnectSocket(): void {
   if (socketInstance) {
     socketInstance.disconnect();
     socketInstance = null;
+  }
+  if (broadcastChannel) {
+    broadcastChannel.close();
+    broadcastChannel = null;
   }
   updateStatus('disconnected');
 }

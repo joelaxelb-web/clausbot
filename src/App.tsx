@@ -80,6 +80,10 @@ import { DedicatedLegalConsultantStudio } from './components/DedicatedLegalConsu
 import { parseLocalPdfFile } from './utils/localPdfParser';
 import { initAuth, uploadBackupToGoogleDrive } from './utils/googleDriveBackup';
 import {
+  saveSharedDraftToFirestore,
+  loadSharedDraftFromFirestore,
+} from './utils/firebase';
+import {
   LegalDocument,
   LegalDocumentSnapshot,
   LegalDocumentVersion,
@@ -1012,13 +1016,24 @@ export default function App() {
       });
       if (resp.ok) {
         const data = await resp.json();
-        const count = Array.isArray(data.highlights) ? data.highlights.length : 6;
-        const timeStr = data.lastSyncedAt
-          ? new Date(data.lastSyncedAt).toLocaleTimeString('id-ID', {
+        const highlightsArr = Array.isArray(data.highlights)
+          ? data.highlights
+          : Array.isArray(data.summaryHighlights)
+            ? data.summaryHighlights
+            : [];
+        const count = highlightsArr.length || 6;
+        let timeStr = 'Terkini';
+        if (data.lastSyncedAt) {
+          const parsedDate = new Date(data.lastSyncedAt);
+          if (!Number.isNaN(parsedDate.getTime())) {
+            timeStr = parsedDate.toLocaleTimeString('id-ID', {
               hour: '2-digit',
               minute: '2-digit',
-            })
-          : 'Terkini';
+            });
+          } else {
+            timeStr = String(data.lastSyncedAt).slice(0, 18);
+          }
+        }
         setRegulationSyncInfo({
           lastSyncedAt: `Update UU ${timeStr} (${count} regulasi)`,
           highlightsCount: count,
@@ -1346,9 +1361,10 @@ export default function App() {
 
     fetch(`/api/legal/share/${encodeURIComponent(sharedParam)}`)
       .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (data?.document) {
-          const sharedDoc: LegalDocument = ensureInitialVersions([data.document])[0];
+      .then(async (data) => {
+        const remoteDoc = data?.document || (await loadSharedDraftFromFirestore(sharedParam));
+        if (remoteDoc) {
+          const sharedDoc: LegalDocument = ensureInitialVersions([remoteDoc])[0];
           setDocuments((prev) => {
             const exists = prev.some((d) => d.id === sharedDoc.id);
             return exists
@@ -4567,6 +4583,7 @@ export default function App() {
           document: activeDoc,
         }),
       }).catch(() => {});
+      void saveSharedDraftToFirestore(currentShareId, activeDoc);
     }, 300);
     return () => clearTimeout(timer);
   }, [activeDoc.id, activeDoc.updatedAt, activeDoc.title, activeDoc.clauses.length, currentShareId]);
